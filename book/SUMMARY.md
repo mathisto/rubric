@@ -6,6 +6,7 @@
 - [What Rubric is for](goals.md)
 - [Whole numbers](numbers.md)
 - [True and false](truth.md)
+- [Names](names.md)
 
 ---
 
