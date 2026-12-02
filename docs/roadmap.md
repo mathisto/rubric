@@ -15,8 +15,8 @@ The design behind these chapters is in [design.md](design.md), and the way each 
 | 2 | What Rubric is for | `book/goals.md` | Purpose, types, execution; goals; reference programs | | done (goals proposed) |
 | 3 | Whole numbers | `book/numbers.md` | Int, arithmetic, transcripts, coded errors, the runner | | done |
 | 4 | True and false | `book/truth.md` | Bool, comparison, logic, the type checker | | done |
-| 5 | Names | `book/names.md` | `let`, `var`, comments, continuation lines, names that last a transcript | | next |
-| 6 | Blocks and choices | `book/blocks.md` | Indentation, `if` as an expression, the decision on blocks | | planned |
+| 5 | Names | `book/names.md` | `let`, `var`, comments, type annotations, names that last a transcript | | done |
+| 6 | Blocks and choices | `book/blocks.md` | Indentation, continuation lines, `if` as an expression, scopes | | next |
 | 7 | Functions | `book/functions.md` | `fn`, signatures, `return`, recursion, inference inside a body | | planned |
 | 8 | Repeating | `book/loops.md` | `while`, `for` over ranges, `break`, `continue` | | planned |
 | 9 | Text | `book/text.md` | Text, escapes, interpolation, length, joining | | planned |

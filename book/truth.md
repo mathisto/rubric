@@ -149,6 +149,7 @@ pub const Name = struct {
 pub const Binding = struct {
     ty: Type,
     value: Value,
+    // slot: binding.fields
 };
 ```
 
@@ -177,7 +178,10 @@ boolean: bool,
 
 ```zig slot=eval.kinds
 .boolean => |b| return .{ .boolean = b },
-.name => |n| return s.names.get(n.text).?.value,
+.name => |n| {
+    // slot: eval.name
+    return s.names.get(n.text).?.value;
+},
 ```
 
 The hints for symbols from other languages fill the lexer's slot for characters it can't read:
@@ -501,6 +505,7 @@ pub fn check(s: *Session, out: *Failure, expr: *const Expr) Error!Type {
         .number => return .int,
         .boolean => return .boolean,
         .name => |n| {
+            // slot: check.name
             if (s.names.get(n.text)) |binding| return binding.ty;
             return fail(s.gpa, out, "N001", n.at, "'{s}' is not defined", .{n.text});
         },
