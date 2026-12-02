@@ -7,6 +7,7 @@
 - [Whole numbers](numbers.md)
 - [True and false](truth.md)
 - [Names](names.md)
+- [Blocks and choices](blocks.md)
 
 ---
 
