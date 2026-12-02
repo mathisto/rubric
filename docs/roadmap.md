@@ -14,8 +14,8 @@ The design behind these chapters is in [design.md](design.md), and the way each 
 | 1 | The book reads itself | `book/code.md` | The extractor, the gate, `gen` | | done |
 | 2 | What Rubric is for | `book/goals.md` | Purpose, types, execution; goals; reference programs | | done (goals proposed) |
 | 3 | Whole numbers | `book/numbers.md` | Int, arithmetic, transcripts, coded errors, the runner | | done |
-| 4 | True and false | `book/truth.md` | Bool, comparison, logic, the type checker | | prose |
-| 5 | Names | `book/names.md` | `let`, `var`, comments, continuation lines, names that last a transcript | | planned |
+| 4 | True and false | `book/truth.md` | Bool, comparison, logic, the type checker | | done |
+| 5 | Names | `book/names.md` | `let`, `var`, comments, continuation lines, names that last a transcript | | next |
 | 6 | Blocks and choices | `book/blocks.md` | Indentation, `if` as an expression, the decision on blocks | | planned |
 | 7 | Functions | `book/functions.md` | `fn`, signatures, `return`, recursion, inference inside a body | | planned |
 | 8 | Repeating | `book/loops.md` | `while`, `for` over ranges, `break`, `continue` | | planned |

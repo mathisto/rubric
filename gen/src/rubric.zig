@@ -14,32 +14,37 @@ const Mismatch = struct {
 fn play(gpa: Allocator, b: extract.Block) Allocator.Error!?Mismatch {
     const error_block = b.hasWord("error");
     if (b.lines.len == 0) return .{ .line = b.line, .message = "an example with no lines" };
+    var session = lang.Session.init(gpa);
     var i: usize = 0;
-    while (i < b.lines.len) : (i += 2) {
-        const at = b.line + i;
-        const typed = b.lines[i];
-        if (!std.mem.startsWith(u8, typed, "> "))
-            return .{ .line = at, .message = "a typed line must start with '> '" };
-        if (i + 1 == b.lines.len or std.mem.startsWith(u8, b.lines[i + 1], "> "))
-            return .{ .line = at, .message = "this typed line has no answer under it" };
-        const expected = b.lines[i + 1];
-        const reply = try lang.answer(gpa, typed[2..]);
+    while (i < b.lines.len) {
+        const typed_at = b.line + i;
+        if (!std.mem.startsWith(u8, b.lines[i], "> "))
+            return .{ .line = typed_at, .message = "a typed line must start with '> '" };
+        var input: std.ArrayList(u8) = .empty;
+        try input.appendSlice(gpa, b.lines[i][2..]);
+        i += 1;
+        if (i == b.lines.len or std.mem.startsWith(u8, b.lines[i], "> "))
+            return .{ .line = typed_at, .message = "this typed line has no answer under it" };
+        const expected = b.lines[i];
+        const answer_at = b.line + i;
+        i += 1;
+        const reply = try session.answer(input.items);
         if (!std.mem.eql(u8, reply, expected)) {
             const message = try std.fmt.allocPrint(gpa, "the book says '{s}', Rubric answers '{s}'", .{ expected, reply });
-            return .{ .line = at + 1, .message = message };
+            return .{ .line = answer_at, .message = message };
         }
-        const last = i + 2 == b.lines.len;
+        const last = i == b.lines.len;
         const is_error = std.mem.startsWith(u8, reply, "error ");
         if (is_error and !error_block)
-            return .{ .line = at + 1, .message = "an example may not answer with an error; label the block rubric error" };
+            return .{ .line = answer_at, .message = "an example may not answer with an error; label the block rubric error" };
         if (is_error and !last)
-            return .{ .line = at + 1, .message = "only the last answer in an error block may be an error" };
+            return .{ .line = answer_at, .message = "only the last answer in an error block may be an error" };
         if (error_block and last and !is_error)
-            return .{ .line = at + 1, .message = "the last answer in an error block must be an error" };
+            return .{ .line = answer_at, .message = "the last answer in an error block must be an error" };
     }
     return null;
 }
-// book/numbers.md:704
+// book/numbers.md:839
 const usage =
     \\usage: rubric LINE
     \\       rubric --book ROOT [--through CHAPTER]
@@ -51,7 +56,8 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(gpa);
     if (args.len == 2 and !std.mem.startsWith(u8, args[1], "--")) {
-        const reply = try lang.answer(gpa, args[1]);
+        var session = lang.Session.init(gpa);
+        const reply = try session.answer(args[1]);
         try std.Io.File.stdout().writeStreamingAll(io, reply);
         try std.Io.File.stdout().writeStreamingAll(io, "\n");
         if (std.mem.startsWith(u8, reply, "error ")) std.process.exit(1);

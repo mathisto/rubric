@@ -1,13 +1,19 @@
-// book/numbers.md:156
+// book/numbers.md:164
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// Where something sits in typed input, counting from 1.
+pub const Pos = struct {
+    line: usize,
+    column: usize,
+};
+
 /// A mistake Rubric found: its code, what went wrong, and, for mistakes in
-/// what was typed, the column where it starts.
+/// what was typed, where it starts.
 pub const Failure = struct {
     code: []const u8,
     message: []const u8,
-    column: ?usize = null,
+    at: ?Pos = null,
 };
 
 pub const Error = error{ Failed, OutOfMemory };
@@ -17,120 +23,187 @@ fn fail(
     gpa: Allocator,
     out: *Failure,
     code: []const u8,
-    column: ?usize,
+    at: ?Pos,
     comptime fmt: []const u8,
     args: anytype,
 ) Error {
     const message = std.fmt.allocPrint(gpa, fmt, args) catch return error.OutOfMemory;
-    out.* = .{ .code = code, .message = message, .column = column };
+    out.* = .{ .code = code, .message = message, .at = at };
     return error.Failed;
 }
 
 /// The one line every error takes.
 pub fn describe(gpa: Allocator, failure: Failure) Allocator.Error![]const u8 {
-    if (failure.column) |column|
-        return std.fmt.allocPrint(gpa, "error {s}: {s} (column {d})", .{ failure.code, failure.message, column });
-    return std.fmt.allocPrint(gpa, "error {s}: {s}", .{ failure.code, failure.message });
+    const at = failure.at orelse
+        return std.fmt.allocPrint(gpa, "error {s}: {s}", .{ failure.code, failure.message });
+    if (at.line == 1)
+        return std.fmt.allocPrint(gpa, "error {s}: {s} (column {d})", .{ failure.code, failure.message, at.column });
+    return std.fmt.allocPrint(gpa, "error {s}: {s} (line {d}, column {d})", .{ failure.code, failure.message, at.line, at.column });
 }
-// book/numbers.md:243
+// book/numbers.md:259
 fn isDigit(c: u8) bool {
     return c >= '0' and c <= '9';
 }
 
-/// Reads the number that starts at `start`, adds its token, and returns
-/// where the number ends.
-fn lexNumber(
-    gpa: Allocator,
-    out: *Failure,
-    line: []const u8,
-    start: usize,
-    tokens: *std.ArrayList(Token),
-) Error!usize {
+/// Reads the number under the cursor and adds its token.
+fn lexNumber(gpa: Allocator, out: *Failure, cur: *Cursor, tokens: *std.ArrayList(Token)) Error!void {
+    const start = cur.i;
+    const at = cur.pos();
     var digits: std.ArrayList(u8) = .empty;
-    var i = start;
-    while (i < line.len) : (i += 1) {
-        const c = line[i];
+    while (cur.i < cur.text.len) : (cur.i += 1) {
+        const c = cur.text[cur.i];
         if (c == '_') {
-            const between = i > start and isDigit(line[i - 1]) and i + 1 < line.len and isDigit(line[i + 1]);
-            if (!between) return fail(gpa, out, "L003", i + 1, "an underscore must sit between two digits", .{});
+            const i = cur.i;
+            const between = i > start and isDigit(cur.text[i - 1]) and i + 1 < cur.text.len and isDigit(cur.text[i + 1]);
+            if (!between) return fail(gpa, out, "L003", cur.pos(), "an underscore must sit between two digits", .{});
         } else if (isDigit(c)) {
             try digits.append(gpa, c);
         } else break;
     }
     if (digits.items.len > 1 and digits.items[0] == '0')
-        return fail(gpa, out, "L002", start + 1, "a number may not start with 0", .{});
+        return fail(gpa, out, "L002", at, "a number may not start with 0", .{});
     const value = std.fmt.parseInt(i64, digits.items, 10) catch
-        return fail(gpa, out, "L004", start + 1, "{s} does not fit in an Int", .{digits.items});
-    try tokens.append(gpa, .{ .kind = .number, .column = start + 1, .value = value });
-    return i;
+        return fail(gpa, out, "L004", at, "{s} does not fit in an Int", .{digits.items});
+    try tokens.append(gpa, .{ .kind = .number, .at = at, .text = cur.text[start..cur.i], .value = value });
 }
-// book/numbers.md:297
-/// One piece of a typed line.
+// book/numbers.md:309
+/// One piece of typed input.
 pub const Token = struct {
     kind: Kind,
-    /// Where the token starts, counting from 1.
-    column: usize,
+    at: Pos,
+    text: []const u8,
     value: i64 = 0,
 
-    pub const Kind = enum { number, plus, minus, star, slash, percent, open, close, end };
+    pub const Kind = enum {
+        number,
+        plus,
+        minus,
+        star,
+        slash,
+        percent,
+        open,
+        close,
+        end,
+        // book/truth.md:87
+        kw_true,
+        kw_false,
+        kw_and,
+        kw_or,
+        kw_not,
+        name,
+        // book/truth.md:242
+        equal_equal,
+        bang_equal,
+        less,
+        less_equal,
+        greater,
+        greater_equal,
+    };
+};
 
-    /// How the token is written, for messages.
-    pub fn spelling(kind: Kind) []const u8 {
-        return switch (kind) {
-            .plus => "+",
-            .minus => "-",
-            .star => "*",
-            .slash => "/",
-            .percent => "%",
-            .open => "(",
-            .close => ")",
-            .number, .end => "",
-        };
+const Symbol = struct {
+    text: []const u8,
+    kind: Token.Kind,
+};
+
+const symbols = [_]Symbol{
+    .{ .text = "+", .kind = .plus },
+    .{ .text = "-", .kind = .minus },
+    .{ .text = "*", .kind = .star },
+    .{ .text = "/", .kind = .slash },
+    .{ .text = "%", .kind = .percent },
+    .{ .text = "(", .kind = .open },
+    .{ .text = ")", .kind = .close },
+    // book/truth.md:251
+    .{ .text = "==", .kind = .equal_equal },
+    .{ .text = "!=", .kind = .bang_equal },
+    .{ .text = "<", .kind = .less },
+    .{ .text = "<=", .kind = .less_equal },
+    .{ .text = ">", .kind = .greater },
+    .{ .text = ">=", .kind = .greater_equal },
+};
+
+/// The lexer's place in the input.
+const Cursor = struct {
+    text: []const u8,
+    i: usize = 0,
+    line: usize = 1,
+    line_start: usize = 0,
+
+    fn pos(cur: Cursor) Pos {
+        return .{ .line = cur.line, .column = cur.i - cur.line_start + 1 };
     }
 };
 
-/// Breaks a typed line into tokens.
-pub fn lex(gpa: Allocator, out: *Failure, line: []const u8) Error![]const Token {
+/// Breaks typed input into tokens.
+pub fn lex(gpa: Allocator, out: *Failure, text: []const u8) Error![]const Token {
     var tokens: std.ArrayList(Token) = .empty;
-    var i: usize = 0;
-    while (i < line.len) {
-        const c = line[i];
+    var cur: Cursor = .{ .text = text };
+    while (cur.i < text.len) {
+        const c = text[cur.i];
         if (c == ' ') {
-            i += 1;
+            cur.i += 1;
             continue;
         }
         if (isDigit(c)) {
-            i = try lexNumber(gpa, out, line, i, &tokens);
+            try lexNumber(gpa, out, &cur, &tokens);
             continue;
         }
-        const kind: Token.Kind = switch (c) {
-            '+' => .plus,
-            '-' => .minus,
-            '*' => .star,
-            '/' => .slash,
-            '%' => .percent,
-            '(' => .open,
-            ')' => .close,
-            else => return fail(gpa, out, "L001", i + 1, "unexpected character '{c}'", .{c}),
+        // book/truth.md:96
+        if (isLetter(c)) {
+            try lexWord(gpa, &cur, &tokens);
+            continue;
+        }
+        if (c == '\n') {
+            cur.i += 1;
+            cur.line += 1;
+            cur.line_start = cur.i;
+            continue;
+        }
+        var best: ?Symbol = null;
+        for (symbols) |symbol| {
+            if (!std.mem.startsWith(u8, text[cur.i..], symbol.text)) continue;
+            if (best == null or symbol.text.len > best.?.text.len) best = symbol;
+        }
+        const symbol = best orelse {
+            // book/truth.md:186
+            const hint: ?[]const u8 = switch (c) {
+                '!' => "not",
+                '&' => "and",
+                '|' => "or",
+                else => null,
+            };
+            if (hint) |word| return fail(gpa, out, "L001", cur.pos(), "unexpected character '{c}'; write '{s}'", .{ c, word });
+            return fail(gpa, out, "L001", cur.pos(), "unexpected character '{c}'", .{c});
         };
-        try tokens.append(gpa, .{ .kind = kind, .column = i + 1 });
-        i += 1;
+        try tokens.append(gpa, .{ .kind = symbol.kind, .at = cur.pos(), .text = symbol.text });
+        cur.i += symbol.text.len;
     }
-    try tokens.append(gpa, .{ .kind = .end, .column = line.len + 1 });
+    try tokens.append(gpa, .{ .kind = .end, .at = cur.pos(), .text = "" });
     return tokens.items;
 }
-// book/numbers.md:406
+// book/numbers.md:449
 /// An expression, as the parser builds it.
 pub const Expr = union(enum) {
     number: i64,
-    negate: *const Expr,
+    unary: Unary,
     binary: Binary,
+    // book/truth.md:138
+    boolean: bool,
+    name: Name,
+};
+
+pub const Unary = struct {
+    op: Op,
+    operand: *const Expr,
+    at: Pos,
 };
 
 pub const Binary = struct {
     op: Op,
     left: *const Expr,
     right: *const Expr,
+    at: Pos,
 };
 
 pub const Op = enum {
@@ -139,17 +212,69 @@ pub const Op = enum {
     multiply,
     divide,
     remainder,
-
-    pub fn symbol(op: Op) []const u8 {
-        return switch (op) {
-            .add => "+",
-            .subtract => "-",
-            .multiply => "*",
-            .divide => "/",
-            .remainder => "%",
-        };
-    }
+    negate,
+    // book/truth.md:260
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal,
+    // book/truth.md:397
+    logical_and,
+    logical_or,
+    logical_not,
 };
+
+/// An operator written between two operands.
+const Infix = struct {
+    kind: Token.Kind,
+    op: Op,
+    power: u8,
+    // book/truth.md:330
+    comparison: bool = false,
+};
+
+const infixes = [_]Infix{
+    .{ .kind = .plus, .op = .add, .power = 50 },
+    .{ .kind = .minus, .op = .subtract, .power = 50 },
+    .{ .kind = .star, .op = .multiply, .power = 60 },
+    .{ .kind = .slash, .op = .divide, .power = 60 },
+    .{ .kind = .percent, .op = .remainder, .power = 60 },
+    // book/truth.md:334
+    .{ .kind = .equal_equal, .op = .equal, .power = 30, .comparison = true },
+    .{ .kind = .bang_equal, .op = .not_equal, .power = 30, .comparison = true },
+    .{ .kind = .less, .op = .less, .power = 30, .comparison = true },
+    .{ .kind = .less_equal, .op = .less_equal, .power = 30, .comparison = true },
+    .{ .kind = .greater, .op = .greater, .power = 30, .comparison = true },
+    .{ .kind = .greater_equal, .op = .greater_equal, .power = 30, .comparison = true },
+    // book/truth.md:409
+    .{ .kind = .kw_and, .op = .logical_and, .power = 20 },
+    .{ .kind = .kw_or, .op = .logical_or, .power = 10 },
+};
+
+/// An operator written before its operand.
+const Prefix = struct {
+    kind: Token.Kind,
+    op: Op,
+    power: u8,
+};
+
+const prefixes = [_]Prefix{
+    .{ .kind = .minus, .op = .negate, .power = 70 },
+    // book/truth.md:414
+    .{ .kind = .kw_not, .op = .logical_not, .power = 25 },
+};
+
+fn infixFor(kind: Token.Kind) ?Infix {
+    for (infixes) |row| if (row.kind == kind) return row;
+    return null;
+}
+
+fn prefixFor(kind: Token.Kind) ?Prefix {
+    for (prefixes) |row| if (row.kind == kind) return row;
+    return null;
+}
 
 const Parser = struct {
     gpa: Allocator,
@@ -167,48 +292,37 @@ const Parser = struct {
         return made;
     }
 
-    /// Addition and subtraction: the loosest level.
-    fn sum(p: *Parser) Error!*const Expr {
-        var left = try p.product();
-        while (true) {
-            const op: Op = switch (p.peek().kind) {
-                .plus => .add,
-                .minus => .subtract,
-                else => return left,
-            };
+    /// An expression whose operators all have at least `min` power.
+    fn expression(p: *Parser, min: u8) Error!*const Expr {
+        var left = try p.operand();
+        while (infixFor(p.peek().kind)) |row| {
+            if (row.power < min) break;
+            const token = p.peek();
             p.pos += 1;
-            const right = try p.product();
-            left = try p.node(.{ .binary = .{ .op = op, .left = left, .right = right } });
+            const right = try p.expression(row.power + 1);
+            left = try p.node(.{ .binary = .{ .op = row.op, .left = left, .right = right, .at = token.at } });
+            // book/truth.md:343
+            if (row.comparison) {
+                if (infixFor(p.peek().kind)) |next| {
+                    if (next.comparison) return fail(p.gpa, p.out, "P005", p.peek().at, "comparisons can't be chained; use 'and'", .{});
+                }
+            }
         }
+        return left;
     }
 
-    /// Multiplication, division and remainder.
-    fn product(p: *Parser) Error!*const Expr {
-        var left = try p.unary();
-        while (true) {
-            const op: Op = switch (p.peek().kind) {
-                .star => .multiply,
-                .slash => .divide,
-                .percent => .remainder,
-                else => return left,
-            };
+    /// A value, perhaps behind prefix operators.
+    fn operand(p: *Parser) Error!*const Expr {
+        const token = p.peek();
+        if (prefixFor(token.kind)) |row| {
             p.pos += 1;
-            const right = try p.unary();
-            left = try p.node(.{ .binary = .{ .op = op, .left = left, .right = right } });
-        }
-    }
-
-    /// A minus sign, which binds tightest of all.
-    fn unary(p: *Parser) Error!*const Expr {
-        if (p.peek().kind == .minus) {
-            p.pos += 1;
-            const operand = try p.unary();
-            return p.node(.{ .negate = operand });
+            const inner = try p.expression(row.power);
+            return p.node(.{ .unary = .{ .op = row.op, .operand = inner, .at = token.at } });
         }
         return p.primary();
     }
 
-    /// A number, or an expression in parentheses.
+    /// A number, a parenthesized expression, or what later chapters add.
     fn primary(p: *Parser) Error!*const Expr {
         const token = p.peek();
         switch (token.kind) {
@@ -218,75 +332,168 @@ const Parser = struct {
             },
             .open => {
                 p.pos += 1;
-                const inner = try p.sum();
+                const inner = try p.expression(0);
                 switch (p.peek().kind) {
                     .close => p.pos += 1,
-                    .end => return fail(p.gpa, p.out, "P002", token.column, "this '(' is never closed", .{}),
+                    .end => return fail(p.gpa, p.out, "P002", token.at, "this '(' is never closed", .{}),
                     else => return p.missingOperator(),
                 }
                 return inner;
             },
-            else => {
-                if (p.pos == 0) return fail(p.gpa, p.out, "P001", token.column, "expected a number", .{});
-                const before = Token.spelling(p.tokens[p.pos - 1].kind);
-                return fail(p.gpa, p.out, "P001", token.column, "expected a number after '{s}'", .{before});
+            // book/truth.md:160
+            .kw_true, .kw_false => {
+                p.pos += 1;
+                return p.node(.{ .boolean = token.kind == .kw_true });
             },
+            .name => {
+                p.pos += 1;
+                return p.node(.{ .name = .{ .text = token.text, .at = token.at } });
+            },
+            else => return p.missingValue(),
         }
+    }
+
+    fn missingValue(p: *Parser) Error {
+        const token = p.peek();
+        if (p.pos == 0) return fail(p.gpa, p.out, "P001", token.at, "expected a value", .{});
+        const before = p.tokens[p.pos - 1].text;
+        return fail(p.gpa, p.out, "P001", token.at, "expected a value after '{s}'", .{before});
     }
 
     /// Something follows a finished expression without an operator to join it.
     fn missingOperator(p: *Parser) Error {
         const token = p.peek();
         return switch (token.kind) {
-            .number => fail(p.gpa, p.out, "P003", token.column, "expected an operator before {d}", .{token.value}),
-            .open => fail(p.gpa, p.out, "P003", token.column, "expected an operator before '('", .{}),
-            else => fail(p.gpa, p.out, "P004", token.column, "this ')' has no '(' to close", .{}),
+            .number => fail(p.gpa, p.out, "P003", token.at, "expected an operator before {s}", .{token.text}),
+            .close => fail(p.gpa, p.out, "P004", token.at, "this ')' has no '(' to close", .{}),
+            else => fail(p.gpa, p.out, "P003", token.at, "expected an operator before '{s}'", .{token.text}),
         };
     }
 };
 
-/// Parses a typed line's tokens into one expression.
+/// Parses tokens into one expression.
 pub fn parse(gpa: Allocator, out: *Failure, tokens: []const Token) Error!*const Expr {
     var p: Parser = .{ .gpa = gpa, .out = out, .tokens = tokens };
-    const expr = try p.sum();
+    const expr = try p.expression(0);
     if (p.peek().kind != .end) return p.missingOperator();
     return expr;
 }
-// book/numbers.md:573
+// book/numbers.md:645
+/// A value Rubric computed.
+pub const Value = union(enum) {
+    int: i64,
+    // book/truth.md:171
+    boolean: bool,
+};
+
+/// How a value is written in an answer.
+pub fn show(gpa: Allocator, value: Value) Allocator.Error![]const u8 {
+    switch (value) {
+        .int => |n| return std.fmt.allocPrint(gpa, "{d}", .{n}),
+        // book/truth.md:175
+        .boolean => |b| return if (b) "true" else "false",
+    }
+}
+
+/// How an operator is written, for messages.
+fn spelling(op: Op) []const u8 {
+    return switch (op) {
+        .add => "+",
+        .subtract, .negate => "-",
+        .multiply => "*",
+        .divide => "/",
+        .remainder => "%",
+        // book/truth.md:269
+        .equal => "==",
+        .not_equal => "!=",
+        .less => "<",
+        .less_equal => "<=",
+        .greater => ">",
+        .greater_equal => ">=",
+        // book/truth.md:403
+        .logical_and => "and",
+        .logical_or => "or",
+        .logical_not => "not",
+    };
+}
+// book/numbers.md:675
 /// Computes an expression's value.
-pub fn evaluate(gpa: Allocator, out: *Failure, expr: *const Expr) Error!i64 {
+pub fn evaluate(s: *Session, out: *Failure, expr: *const Expr) Error!Value {
     switch (expr.*) {
-        .number => |n| return n,
-        .negate => |inner| {
-            const value = try evaluate(gpa, out, inner);
-            const result = @subWithOverflow(@as(i64, 0), value);
-            if (result[1] != 0) return fail(gpa, out, "R001", null, "-({d}) does not fit in an Int", .{value});
-            return result[0];
+        .number => |n| return .{ .int = n },
+        .unary => |u| {
+            const value = try evaluate(s, out, u.operand);
+            return applyUnary(s.gpa, out, u.op, value);
         },
         .binary => |b| {
-            const left = try evaluate(gpa, out, b.left);
-            const right = try evaluate(gpa, out, b.right);
-            return apply(gpa, out, b.op, left, right);
+            // book/truth.md:424
+            if (b.op == .logical_and or b.op == .logical_or) {
+                const first = try evaluate(s, out, b.left);
+                if (first.boolean == (b.op == .logical_or)) return first;
+                return evaluate(s, out, b.right);
+            }
+            const left = try evaluate(s, out, b.left);
+            const right = try evaluate(s, out, b.right);
+            return applyBinary(s.gpa, out, b.op, left, right);
         },
+        // book/truth.md:179
+        .boolean => |b| return .{ .boolean = b },
+        .name => |n| return s.names.get(n.text).?.value,
+    }
+}
+
+fn applyUnary(gpa: Allocator, out: *Failure, op: Op, value: Value) Error!Value {
+    switch (op) {
+        .negate => {
+            const n = value.int;
+            const result = @subWithOverflow(@as(i64, 0), n);
+            if (result[1] != 0) return fail(gpa, out, "R001", null, "-({d}) does not fit in an Int", .{n});
+            return .{ .int = result[0] };
+        },
+        // book/truth.md:418
+        .logical_not => return .{ .boolean = !value.boolean },
+        else => unreachable,
     }
 }
 
 fn tooBig(gpa: Allocator, out: *Failure, op: Op, left: i64, right: i64) Error {
-    return fail(gpa, out, "R001", null, "{d} {s} {d} does not fit in an Int", .{ left, op.symbol(), right });
+    return fail(gpa, out, "R001", null, "{d} {s} {d} does not fit in an Int", .{ left, spelling(op), right });
 }
 
-fn apply(gpa: Allocator, out: *Failure, op: Op, left: i64, right: i64) Error!i64 {
-    const result = switch (op) {
-        .add => @addWithOverflow(left, right),
-        .subtract => @subWithOverflow(left, right),
-        .multiply => @mulWithOverflow(left, right),
-        // book/numbers.md:654
-        .divide, .remainder => return divide(gpa, out, op, left, right),
-    };
-    if (result[1] != 0) return tooBig(gpa, out, op, left, right);
-    return result[0];
+fn applyBinary(gpa: Allocator, out: *Failure, op: Op, left: Value, right: Value) Error!Value {
+    switch (op) {
+        .add, .subtract, .multiply => {
+            const a = left.int;
+            const b = right.int;
+            const result = switch (op) {
+                .add => @addWithOverflow(a, b),
+                .subtract => @subWithOverflow(a, b),
+                .multiply => @mulWithOverflow(a, b),
+                else => unreachable,
+            };
+            if (result[1] != 0) return tooBig(gpa, out, op, a, b);
+            return .{ .int = result[0] };
+        },
+        // book/numbers.md:777
+        .divide, .remainder => return .{ .int = try divide(gpa, out, op, left.int, right.int) },
+        // book/truth.md:280
+        .less, .less_equal, .greater, .greater_equal => {
+            const a = left.int;
+            const b = right.int;
+            return .{ .boolean = switch (op) {
+                .less => a < b,
+                .less_equal => a <= b,
+                .greater => a > b,
+                .greater_equal => a >= b,
+                else => unreachable,
+            } };
+        },
+        .equal => return .{ .boolean = equal(left, right) },
+        .not_equal => return .{ .boolean = !equal(left, right) },
+        else => unreachable,
+    }
 }
-// book/numbers.md:658
+// book/numbers.md:781
 /// Division that rounds down, and the remainder that goes with it.
 fn divide(gpa: Allocator, out: *Failure, op: Op, left: i64, right: i64) Error!i64 {
     if (right == 0) return fail(gpa, out, "R002", null, "division by zero", .{});
@@ -299,19 +506,171 @@ fn divide(gpa: Allocator, out: *Failure, op: Op, left: i64, right: i64) Error!i6
     if (rem != 0 and (rem < 0) != (right < 0)) return rem + right;
     return rem;
 }
-// book/numbers.md:677
-/// Rubric's answer to one typed line: its value, or the error it found.
-pub fn answer(gpa: Allocator, line: []const u8) Allocator.Error![]const u8 {
-    var failure: Failure = undefined;
-    const value = run(gpa, &failure, line) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Failed => return describe(gpa, failure),
-    };
-    return std.fmt.allocPrint(gpa, "{d}", .{value});
+// book/numbers.md:800
+/// One run of Rubric: a transcript, or a single line from the command.
+pub const Session = struct {
+    gpa: Allocator,
+    // book/truth.md:156
+    names: std.StringHashMapUnmanaged(Binding) = .empty,
+
+    pub fn init(gpa: Allocator) Session {
+        return .{ .gpa = gpa };
+    }
+
+    /// Rubric's answer to typed input: its value, or the error it found.
+    pub fn answer(s: *Session, input: []const u8) Allocator.Error![]const u8 {
+        var failure: Failure = undefined;
+        return s.run(&failure, input) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Failed => return describe(s.gpa, failure),
+        };
+    }
+
+    fn run(s: *Session, out: *Failure, input: []const u8) Error![]const u8 {
+        const tokens = try lex(s.gpa, out, input);
+        const expr = try parse(s.gpa, out, tokens);
+        // book/truth.md:539
+        _ = try check(s, out, expr);
+        const value = try evaluate(s, out, expr);
+        return show(s.gpa, value);
+    }
+};
+// book/truth.md:103
+fn isLetter(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_';
 }
 
-fn run(gpa: Allocator, out: *Failure, line: []const u8) Error!i64 {
-    const tokens = try lex(gpa, out, line);
-    const expr = try parse(gpa, out, tokens);
-    return evaluate(gpa, out, expr);
+const Keyword = struct {
+    text: []const u8,
+    kind: Token.Kind,
+};
+
+const keywords = [_]Keyword{
+    .{ .text = "true", .kind = .kw_true },
+    .{ .text = "false", .kind = .kw_false },
+    .{ .text = "and", .kind = .kw_and },
+    .{ .text = "or", .kind = .kw_or },
+    .{ .text = "not", .kind = .kw_not },
+};
+
+/// Reads the word under the cursor: a keyword, or a name.
+fn lexWord(gpa: Allocator, cur: *Cursor, tokens: *std.ArrayList(Token)) Allocator.Error!void {
+    const start = cur.i;
+    const at = cur.pos();
+    while (cur.i < cur.text.len and (isLetter(cur.text[cur.i]) or isDigit(cur.text[cur.i]))) cur.i += 1;
+    const word = cur.text[start..cur.i];
+    var kind: Token.Kind = .name;
+    for (keywords) |keyword| {
+        if (std.mem.eql(u8, keyword.text, word)) kind = keyword.kind;
+    }
+    try tokens.append(gpa, .{ .kind = kind, .at = at, .text = word });
+}
+// book/truth.md:143
+pub const Name = struct {
+    text: []const u8,
+    at: Pos,
+};
+
+/// What a name means: its type and its value.
+pub const Binding = struct {
+    ty: Type,
+    value: Value,
+};
+// book/truth.md:296
+/// Whether two values of the same type are equal.
+pub fn equal(a: Value, b: Value) bool {
+    switch (a) {
+        .int => |n| return n == b.int,
+        .boolean => |x| return x == b.boolean,
+    }
+}
+// book/truth.md:468
+/// The type of a value.
+pub const Type = union(enum) {
+    int: void,
+    boolean: void,
+};
+
+/// How a type is written, for messages.
+pub fn typeName(gpa: Allocator, t: Type) Allocator.Error![]const u8 {
+    _ = gpa;
+    switch (t) {
+        .int => return "Int",
+        .boolean => return "Bool",
+    }
+}
+
+/// Whether two types are the same.
+pub fn sameType(a: Type, b: Type) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    switch (a) {
+        .int, .boolean => return true,
+    }
+}
+// book/truth.md:498
+/// Works out an expression's type, or finds the mistake that stops it.
+pub fn check(s: *Session, out: *Failure, expr: *const Expr) Error!Type {
+    switch (expr.*) {
+        .number => return .int,
+        .boolean => return .boolean,
+        .name => |n| {
+            if (s.names.get(n.text)) |binding| return binding.ty;
+            return fail(s.gpa, out, "N001", n.at, "'{s}' is not defined", .{n.text});
+        },
+        .unary => |u| {
+            const operand = try check(s, out, u.operand);
+            return checkUnary(s.gpa, out, u, operand);
+        },
+        .binary => |b| {
+            const left = try check(s, out, b.left);
+            const right = try check(s, out, b.right);
+            return checkBinary(s.gpa, out, b, left, right);
+        },
+    }
+}
+
+fn checkUnary(gpa: Allocator, out: *Failure, u: Unary, t: Type) Error!Type {
+    switch (u.op) {
+        // book/truth.md:557
+        .negate => {
+            if (t != .int) return fail(gpa, out, "T001", u.at, "'-' needs an Int, not {s}", .{try typeName(gpa, t)});
+            return .int;
+        },
+        // book/truth.md:615
+        .logical_not => {
+            if (t != .boolean) return fail(gpa, out, "T004", u.at, "'not' needs a Bool, not {s}", .{try typeName(gpa, t)});
+            return .boolean;
+        },
+        else => unreachable,
+    }
+}
+
+fn checkBinary(gpa: Allocator, out: *Failure, b: Binary, left: Type, right: Type) Error!Type {
+    const op = spelling(b.op);
+    switch (b.op) {
+        // book/truth.md:564
+        .add, .subtract, .multiply, .divide, .remainder => {
+            if (left != .int or right != .int)
+                return fail(gpa, out, "T001", b.at, "'{s}' needs two Ints, not {s} and {s}", .{ op, try typeName(gpa, left), try typeName(gpa, right) });
+            return .int;
+        },
+        // book/truth.md:588
+        .less, .less_equal, .greater, .greater_equal => {
+            if (left != .int or right != .int)
+                return fail(gpa, out, "T002", b.at, "'{s}' needs two Ints, not {s} and {s}", .{ op, try typeName(gpa, left), try typeName(gpa, right) });
+            return .boolean;
+        },
+        .equal, .not_equal => {
+            if (!sameType(left, right))
+                return fail(gpa, out, "T003", b.at, "'{s}' needs two values of the same type, not {s} and {s}", .{ op, try typeName(gpa, left), try typeName(gpa, right) });
+            return .boolean;
+        },
+        // book/truth.md:622
+        .logical_and, .logical_or => {
+            if (left != .boolean or right != .boolean)
+                return fail(gpa, out, "T004", b.at, "'{s}' needs two Bools, not {s} and {s}", .{ op, try typeName(gpa, left), try typeName(gpa, right) });
+            return .boolean;
+        },
+        else => unreachable,
+    }
 }

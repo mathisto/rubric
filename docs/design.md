@@ -89,6 +89,8 @@ fn main(args: List(Text)) -> Result((), Text):
 
 ### Errors
 
+Error codes start with a letter for the stage that found them: L lexer, P parser, N names, T types, R running. A word that isn't a keyword is always a name, so an unknown word is N001, "not defined", from Chapter 4 on.
+
 A function that can fail returns `Result(value, error)`. `try` unwraps a success or returns the failure to the caller at once. A program that ends with a failure prints it and exits with a nonzero code. An `Option` converts to a `Result` with `or_error`.
 
 ### Concurrency

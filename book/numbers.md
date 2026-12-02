@@ -86,7 +86,7 @@ The gate runs every example and every error in the book on every commit. An exam
 
 There is one exception, for the order the book is written in. A chapter's prose is committed before its code, and until the code lands, its examples can't pass. Such a chapter starts with the line `<!-- prose only -->`, which GitHub and the website both hide. The runner counts its examples as waiting, reports how many, and doesn't run them. The commit that adds the chapter's code removes the line.
 
-The runner is part of the `rubric` command, described at the end of this chapter. It plays a transcript two lines at a time: it hands the typed line to Rubric, and compares the answer with the line under it.
+The runner is part of the `rubric` command, described at the end of this chapter. Each transcript is one session: it starts fresh, and later chapters let a line remember what an earlier line in the same transcript said. The runner reads a typed line, leaves a slot where a later chapter lets typed input run over several lines, then compares Rubric's answer with the line under it.
 
 ```zig file=src/rubric.zig
 const std = @import("std");
@@ -104,28 +104,34 @@ const Mismatch = struct {
 fn play(gpa: Allocator, b: extract.Block) Allocator.Error!?Mismatch {
     const error_block = b.hasWord("error");
     if (b.lines.len == 0) return .{ .line = b.line, .message = "an example with no lines" };
+    var session = lang.Session.init(gpa);
     var i: usize = 0;
-    while (i < b.lines.len) : (i += 2) {
-        const at = b.line + i;
-        const typed = b.lines[i];
-        if (!std.mem.startsWith(u8, typed, "> "))
-            return .{ .line = at, .message = "a typed line must start with '> '" };
-        if (i + 1 == b.lines.len or std.mem.startsWith(u8, b.lines[i + 1], "> "))
-            return .{ .line = at, .message = "this typed line has no answer under it" };
-        const expected = b.lines[i + 1];
-        const reply = try lang.answer(gpa, typed[2..]);
+    while (i < b.lines.len) {
+        const typed_at = b.line + i;
+        if (!std.mem.startsWith(u8, b.lines[i], "> "))
+            return .{ .line = typed_at, .message = "a typed line must start with '> '" };
+        var input: std.ArrayList(u8) = .empty;
+        try input.appendSlice(gpa, b.lines[i][2..]);
+        i += 1;
+        // slot: play.continuation
+        if (i == b.lines.len or std.mem.startsWith(u8, b.lines[i], "> "))
+            return .{ .line = typed_at, .message = "this typed line has no answer under it" };
+        const expected = b.lines[i];
+        const answer_at = b.line + i;
+        i += 1;
+        const reply = try session.answer(input.items);
         if (!std.mem.eql(u8, reply, expected)) {
             const message = try std.fmt.allocPrint(gpa, "the book says '{s}', Rubric answers '{s}'", .{ expected, reply });
-            return .{ .line = at + 1, .message = message };
+            return .{ .line = answer_at, .message = message };
         }
-        const last = i + 2 == b.lines.len;
+        const last = i == b.lines.len;
         const is_error = std.mem.startsWith(u8, reply, "error ");
         if (is_error and !error_block)
-            return .{ .line = at + 1, .message = "an example may not answer with an error; label the block rubric error" };
+            return .{ .line = answer_at, .message = "an example may not answer with an error; label the block rubric error" };
         if (is_error and !last)
-            return .{ .line = at + 1, .message = "only the last answer in an error block may be an error" };
+            return .{ .line = answer_at, .message = "only the last answer in an error block may be an error" };
         if (error_block and last and !is_error)
-            return .{ .line = at + 1, .message = "the last answer in an error block must be an error" };
+            return .{ .line = answer_at, .message = "the last answer in an error block must be an error" };
     }
     return null;
 }
@@ -145,23 +151,31 @@ The code is a letter and three digits. The letter names the stage of Rubric that
 | Letter | Stage | Found |
 | --- | --- | --- |
 | L | Lexer | Before reading the structure: a character or number that can't be read |
-| P | Parser | In the structure: a missing number, an unclosed parenthesis |
+| P | Parser | In the structure: a missing value, an unclosed parenthesis |
+| N | Names | A name that means nothing |
+| T | Types | A value of the wrong type |
 | R | Running | While computing: a result too big, a division by zero |
 
-The letter T is kept for type errors, which arrive with the second type. When the mistake is in what was typed, the message ends with the column where it starts, counting from 1 at the first character after `> `.
+Names and types arrive in later chapters. When the mistake is in what was typed, the message ends with the column where it starts, counting from 1 at the first character after `> `. Typed input that runs over several lines, which a later chapter allows, gives the line as well: `(line 2, column 5)`.
 
-Every stage reports a mistake the same way: it records a code, a sentence and perhaps a column, and stops. The language's code starts here.
+Every stage reports a mistake the same way: it records a code, a sentence and perhaps a position, and stops. The language's code starts here.
 
 ```zig file=src/lang.zig
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// Where something sits in typed input, counting from 1.
+pub const Pos = struct {
+    line: usize,
+    column: usize,
+};
+
 /// A mistake Rubric found: its code, what went wrong, and, for mistakes in
-/// what was typed, the column where it starts.
+/// what was typed, where it starts.
 pub const Failure = struct {
     code: []const u8,
     message: []const u8,
-    column: ?usize = null,
+    at: ?Pos = null,
 };
 
 pub const Error = error{ Failed, OutOfMemory };
@@ -171,20 +185,22 @@ fn fail(
     gpa: Allocator,
     out: *Failure,
     code: []const u8,
-    column: ?usize,
+    at: ?Pos,
     comptime fmt: []const u8,
     args: anytype,
 ) Error {
     const message = std.fmt.allocPrint(gpa, fmt, args) catch return error.OutOfMemory;
-    out.* = .{ .code = code, .message = message, .column = column };
+    out.* = .{ .code = code, .message = message, .at = at };
     return error.Failed;
 }
 
 /// The one line every error takes.
 pub fn describe(gpa: Allocator, failure: Failure) Allocator.Error![]const u8 {
-    if (failure.column) |column|
-        return std.fmt.allocPrint(gpa, "error {s}: {s} (column {d})", .{ failure.code, failure.message, column });
-    return std.fmt.allocPrint(gpa, "error {s}: {s}", .{ failure.code, failure.message });
+    const at = failure.at orelse
+        return std.fmt.allocPrint(gpa, "error {s}: {s}", .{ failure.code, failure.message });
+    if (at.line == 1)
+        return std.fmt.allocPrint(gpa, "error {s}: {s} (column {d})", .{ failure.code, failure.message, at.column });
+    return std.fmt.allocPrint(gpa, "error {s}: {s} (line {d}, column {d})", .{ failure.code, failure.message, at.line, at.column });
 }
 ```
 
@@ -237,39 +253,33 @@ error L004: 9223372036854775808 does not fit in an Int (column 1)
 
 The smallest Int, -9,223,372,036,854,775,808, can't be written as a literal, because its digits alone are too big before the minus sign applies. Rust has the same wrinkle and works around it. For now we don't: write it as `-9_223_372_036_854_775_807 - 1`.
 
-The lexer reads a number digit by digit, checking each underscore as it meets it, so the error can point at the right column. It collects the digits without the underscores, and only then asks whether they fit.
+The lexer reads a number digit by digit, checking each underscore as it meets it, so the error can point at the right column. It collects the digits without the underscores, and only then asks whether they fit. It is handed a `Cursor`, the lexer's place in the input, described in the next section.
 
 ```zig file=src/lang.zig
 fn isDigit(c: u8) bool {
     return c >= '0' and c <= '9';
 }
 
-/// Reads the number that starts at `start`, adds its token, and returns
-/// where the number ends.
-fn lexNumber(
-    gpa: Allocator,
-    out: *Failure,
-    line: []const u8,
-    start: usize,
-    tokens: *std.ArrayList(Token),
-) Error!usize {
+/// Reads the number under the cursor and adds its token.
+fn lexNumber(gpa: Allocator, out: *Failure, cur: *Cursor, tokens: *std.ArrayList(Token)) Error!void {
+    const start = cur.i;
+    const at = cur.pos();
     var digits: std.ArrayList(u8) = .empty;
-    var i = start;
-    while (i < line.len) : (i += 1) {
-        const c = line[i];
+    while (cur.i < cur.text.len) : (cur.i += 1) {
+        const c = cur.text[cur.i];
         if (c == '_') {
-            const between = i > start and isDigit(line[i - 1]) and i + 1 < line.len and isDigit(line[i + 1]);
-            if (!between) return fail(gpa, out, "L003", i + 1, "an underscore must sit between two digits", .{});
+            const i = cur.i;
+            const between = i > start and isDigit(cur.text[i - 1]) and i + 1 < cur.text.len and isDigit(cur.text[i + 1]);
+            if (!between) return fail(gpa, out, "L003", cur.pos(), "an underscore must sit between two digits", .{});
         } else if (isDigit(c)) {
             try digits.append(gpa, c);
         } else break;
     }
     if (digits.items.len > 1 and digits.items[0] == '0')
-        return fail(gpa, out, "L002", start + 1, "a number may not start with 0", .{});
+        return fail(gpa, out, "L002", at, "a number may not start with 0", .{});
     const value = std.fmt.parseInt(i64, digits.items, 10) catch
-        return fail(gpa, out, "L004", start + 1, "{s} does not fit in an Int", .{digits.items});
-    try tokens.append(gpa, .{ .kind = .number, .column = start + 1, .value = value });
-    return i;
+        return fail(gpa, out, "L004", at, "{s} does not fit in an Int", .{digits.items});
+    try tokens.append(gpa, .{ .kind = .number, .at = at, .text = cur.text[start..cur.i], .value = value });
 }
 ```
 
@@ -291,61 +301,94 @@ Any other character is an error, and the message names it:
 error L001: unexpected character ';' (column 3)
 ```
 
-The lexer turns a typed line into a list of tokens, the pieces the parser works with. Every token remembers its column, and the list always ends with an `end` token, so the parser never runs off the end.
+The lexer turns typed input into a list of tokens, the pieces the parser works with. Every token remembers its text and where it starts, and the list always ends with an `end` token, so the parser never runs off the end.
+
+Symbols live in a table, and the lexer takes the longest one that matches, so that a later chapter can add `<=` beside `<` without changing anything here. The lexer leaves a slot for kinds of token that aren't numbers or symbols, such as words, and another for a better message about a character it can't read. It already counts lines, which only matter once input can span several.
 
 ```zig file=src/lang.zig
-/// One piece of a typed line.
+/// One piece of typed input.
 pub const Token = struct {
     kind: Kind,
-    /// Where the token starts, counting from 1.
-    column: usize,
+    at: Pos,
+    text: []const u8,
     value: i64 = 0,
 
-    pub const Kind = enum { number, plus, minus, star, slash, percent, open, close, end };
+    pub const Kind = enum {
+        number,
+        plus,
+        minus,
+        star,
+        slash,
+        percent,
+        open,
+        close,
+        end,
+        // slot: token.kinds
+    };
+};
 
-    /// How the token is written, for messages.
-    pub fn spelling(kind: Kind) []const u8 {
-        return switch (kind) {
-            .plus => "+",
-            .minus => "-",
-            .star => "*",
-            .slash => "/",
-            .percent => "%",
-            .open => "(",
-            .close => ")",
-            .number, .end => "",
-        };
+const Symbol = struct {
+    text: []const u8,
+    kind: Token.Kind,
+};
+
+const symbols = [_]Symbol{
+    .{ .text = "+", .kind = .plus },
+    .{ .text = "-", .kind = .minus },
+    .{ .text = "*", .kind = .star },
+    .{ .text = "/", .kind = .slash },
+    .{ .text = "%", .kind = .percent },
+    .{ .text = "(", .kind = .open },
+    .{ .text = ")", .kind = .close },
+    // slot: lex.symbols
+};
+
+/// The lexer's place in the input.
+const Cursor = struct {
+    text: []const u8,
+    i: usize = 0,
+    line: usize = 1,
+    line_start: usize = 0,
+
+    fn pos(cur: Cursor) Pos {
+        return .{ .line = cur.line, .column = cur.i - cur.line_start + 1 };
     }
 };
 
-/// Breaks a typed line into tokens.
-pub fn lex(gpa: Allocator, out: *Failure, line: []const u8) Error![]const Token {
+/// Breaks typed input into tokens.
+pub fn lex(gpa: Allocator, out: *Failure, text: []const u8) Error![]const Token {
     var tokens: std.ArrayList(Token) = .empty;
-    var i: usize = 0;
-    while (i < line.len) {
-        const c = line[i];
+    var cur: Cursor = .{ .text = text };
+    while (cur.i < text.len) {
+        const c = text[cur.i];
         if (c == ' ') {
-            i += 1;
+            cur.i += 1;
             continue;
         }
         if (isDigit(c)) {
-            i = try lexNumber(gpa, out, line, i, &tokens);
+            try lexNumber(gpa, out, &cur, &tokens);
             continue;
         }
-        const kind: Token.Kind = switch (c) {
-            '+' => .plus,
-            '-' => .minus,
-            '*' => .star,
-            '/' => .slash,
-            '%' => .percent,
-            '(' => .open,
-            ')' => .close,
-            else => return fail(gpa, out, "L001", i + 1, "unexpected character '{c}'", .{c}),
+        // slot: lex.other
+        if (c == '\n') {
+            cur.i += 1;
+            cur.line += 1;
+            cur.line_start = cur.i;
+            continue;
+        }
+        var best: ?Symbol = null;
+        for (symbols) |symbol| {
+            if (!std.mem.startsWith(u8, text[cur.i..], symbol.text)) continue;
+            if (best == null or symbol.text.len > best.?.text.len) best = symbol;
+        }
+        const symbol = best orelse {
+            // slot: lex.unknown
+            return fail(gpa, out, "L001", cur.pos(), "unexpected character '{c}'", .{c});
         };
-        try tokens.append(gpa, .{ .kind = kind, .column = i + 1 });
-        i += 1;
+        try tokens.append(gpa, .{ .kind = symbol.kind, .at = cur.pos(), .text = symbol.text });
+        cur.i += symbol.text.len;
     }
-    try tokens.append(gpa, .{ .kind = .end, .column = line.len + 1 });
+    try tokens.append(gpa, .{ .kind = .end, .at = cur.pos(), .text = "" });
     return tokens.items;
 }
 ```
@@ -382,7 +425,7 @@ Four mistakes in structure are errors:
 
 ```rubric error
 > 1 +
-error P001: expected a number after '+' (column 4)
+error P001: expected a value after '+' (column 4)
 ```
 
 ```rubric error
@@ -400,20 +443,28 @@ error P003: expected an operator before 2 (column 3)
 error P004: this ')' has no '(' to close (column 6)
 ```
 
-The parser builds a tree from the tokens. Each level of the order of operations is one function, and each calls the next, tighter level for its operands: `sum` calls `product`, `product` calls `unary`, and `unary` calls `primary`, which reads a number or a parenthesized expression. Working left to right inside a level is a loop.
+The parser builds a tree from the tokens. Each operator has a power: how tightly it holds its operands. Addition and subtraction have 50, multiplication, division and remainder 60, and negation 70. The parser reads one operand, then keeps taking operators whose power is at least the level it was asked for, and parses each right side at one level higher. That one rule gives both the order of operations and left-to-right work within a level. The technique is Vaughan Pratt's, from 1973, and it lets later chapters add an operator by adding a row to a table.
 
 ```zig file=src/lang.zig
 /// An expression, as the parser builds it.
 pub const Expr = union(enum) {
     number: i64,
-    negate: *const Expr,
+    unary: Unary,
     binary: Binary,
+    // slot: expr.kinds
+};
+
+pub const Unary = struct {
+    op: Op,
+    operand: *const Expr,
+    at: Pos,
 };
 
 pub const Binary = struct {
     op: Op,
     left: *const Expr,
     right: *const Expr,
+    at: Pos,
 };
 
 pub const Op = enum {
@@ -422,17 +473,48 @@ pub const Op = enum {
     multiply,
     divide,
     remainder,
-
-    pub fn symbol(op: Op) []const u8 {
-        return switch (op) {
-            .add => "+",
-            .subtract => "-",
-            .multiply => "*",
-            .divide => "/",
-            .remainder => "%",
-        };
-    }
+    negate,
+    // slot: op.kinds
 };
+
+/// An operator written between two operands.
+const Infix = struct {
+    kind: Token.Kind,
+    op: Op,
+    power: u8,
+    // slot: parse.infix-fields
+};
+
+const infixes = [_]Infix{
+    .{ .kind = .plus, .op = .add, .power = 50 },
+    .{ .kind = .minus, .op = .subtract, .power = 50 },
+    .{ .kind = .star, .op = .multiply, .power = 60 },
+    .{ .kind = .slash, .op = .divide, .power = 60 },
+    .{ .kind = .percent, .op = .remainder, .power = 60 },
+    // slot: parse.infixes
+};
+
+/// An operator written before its operand.
+const Prefix = struct {
+    kind: Token.Kind,
+    op: Op,
+    power: u8,
+};
+
+const prefixes = [_]Prefix{
+    .{ .kind = .minus, .op = .negate, .power = 70 },
+    // slot: parse.prefixes
+};
+
+fn infixFor(kind: Token.Kind) ?Infix {
+    for (infixes) |row| if (row.kind == kind) return row;
+    return null;
+}
+
+fn prefixFor(kind: Token.Kind) ?Prefix {
+    for (prefixes) |row| if (row.kind == kind) return row;
+    return null;
+}
 
 const Parser = struct {
     gpa: Allocator,
@@ -450,48 +532,32 @@ const Parser = struct {
         return made;
     }
 
-    /// Addition and subtraction: the loosest level.
-    fn sum(p: *Parser) Error!*const Expr {
-        var left = try p.product();
-        while (true) {
-            const op: Op = switch (p.peek().kind) {
-                .plus => .add,
-                .minus => .subtract,
-                else => return left,
-            };
+    /// An expression whose operators all have at least `min` power.
+    fn expression(p: *Parser, min: u8) Error!*const Expr {
+        var left = try p.operand();
+        while (infixFor(p.peek().kind)) |row| {
+            if (row.power < min) break;
+            const token = p.peek();
             p.pos += 1;
-            const right = try p.product();
-            left = try p.node(.{ .binary = .{ .op = op, .left = left, .right = right } });
+            const right = try p.expression(row.power + 1);
+            left = try p.node(.{ .binary = .{ .op = row.op, .left = left, .right = right, .at = token.at } });
+            // slot: parse.after-infix
         }
+        return left;
     }
 
-    /// Multiplication, division and remainder.
-    fn product(p: *Parser) Error!*const Expr {
-        var left = try p.unary();
-        while (true) {
-            const op: Op = switch (p.peek().kind) {
-                .star => .multiply,
-                .slash => .divide,
-                .percent => .remainder,
-                else => return left,
-            };
+    /// A value, perhaps behind prefix operators.
+    fn operand(p: *Parser) Error!*const Expr {
+        const token = p.peek();
+        if (prefixFor(token.kind)) |row| {
             p.pos += 1;
-            const right = try p.unary();
-            left = try p.node(.{ .binary = .{ .op = op, .left = left, .right = right } });
-        }
-    }
-
-    /// A minus sign, which binds tightest of all.
-    fn unary(p: *Parser) Error!*const Expr {
-        if (p.peek().kind == .minus) {
-            p.pos += 1;
-            const operand = try p.unary();
-            return p.node(.{ .negate = operand });
+            const inner = try p.expression(row.power);
+            return p.node(.{ .unary = .{ .op = row.op, .operand = inner, .at = token.at } });
         }
         return p.primary();
     }
 
-    /// A number, or an expression in parentheses.
+    /// A number, a parenthesized expression, or what later chapters add.
     fn primary(p: *Parser) Error!*const Expr {
         const token = p.peek();
         switch (token.kind) {
@@ -501,41 +567,47 @@ const Parser = struct {
             },
             .open => {
                 p.pos += 1;
-                const inner = try p.sum();
+                const inner = try p.expression(0);
                 switch (p.peek().kind) {
                     .close => p.pos += 1,
-                    .end => return fail(p.gpa, p.out, "P002", token.column, "this '(' is never closed", .{}),
+                    .end => return fail(p.gpa, p.out, "P002", token.at, "this '(' is never closed", .{}),
                     else => return p.missingOperator(),
                 }
                 return inner;
             },
-            else => {
-                if (p.pos == 0) return fail(p.gpa, p.out, "P001", token.column, "expected a number", .{});
-                const before = Token.spelling(p.tokens[p.pos - 1].kind);
-                return fail(p.gpa, p.out, "P001", token.column, "expected a number after '{s}'", .{before});
-            },
+            // slot: parse.primary
+            else => return p.missingValue(),
         }
+    }
+
+    fn missingValue(p: *Parser) Error {
+        const token = p.peek();
+        if (p.pos == 0) return fail(p.gpa, p.out, "P001", token.at, "expected a value", .{});
+        const before = p.tokens[p.pos - 1].text;
+        return fail(p.gpa, p.out, "P001", token.at, "expected a value after '{s}'", .{before});
     }
 
     /// Something follows a finished expression without an operator to join it.
     fn missingOperator(p: *Parser) Error {
         const token = p.peek();
         return switch (token.kind) {
-            .number => fail(p.gpa, p.out, "P003", token.column, "expected an operator before {d}", .{token.value}),
-            .open => fail(p.gpa, p.out, "P003", token.column, "expected an operator before '('", .{}),
-            else => fail(p.gpa, p.out, "P004", token.column, "this ')' has no '(' to close", .{}),
+            .number => fail(p.gpa, p.out, "P003", token.at, "expected an operator before {s}", .{token.text}),
+            .close => fail(p.gpa, p.out, "P004", token.at, "this ')' has no '(' to close", .{}),
+            else => fail(p.gpa, p.out, "P003", token.at, "expected an operator before '{s}'", .{token.text}),
         };
     }
 };
 
-/// Parses a typed line's tokens into one expression.
+/// Parses tokens into one expression.
 pub fn parse(gpa: Allocator, out: *Failure, tokens: []const Token) Error!*const Expr {
     var p: Parser = .{ .gpa = gpa, .out = out, .tokens = tokens };
-    const expr = try p.sum();
+    const expr = try p.expression(0);
     if (p.peek().kind != .end) return p.missingOperator();
     return expr;
 }
 ```
+
+The parser reports the operator that is missing its value by its text, so the message reads `after '+'`. A number that turns up where an operator should be keeps the text it was written with, underscores and all.
 
 ## <a id="eval.arithmetic"></a>Adding, subtracting and multiplying
 
@@ -567,40 +639,91 @@ error R001: -9223372036854775807 - 2 does not fit in an Int
 error R001: 3037000500 * 3037000500 does not fit in an Int
 ```
 
-The evaluator walks the tree from the bottom up. Zig's overflow-checking builtins report whether a result fit, so an Int that would wrap becomes error R001 instead. Division gets its own section, and its own slot.
+Evaluating produces a value. There is one kind of value so far, an Int, and a slot for the kinds later chapters add.
+
+```zig file=src/lang.zig
+/// A value Rubric computed.
+pub const Value = union(enum) {
+    int: i64,
+    // slot: value.kinds
+};
+
+/// How a value is written in an answer.
+pub fn show(gpa: Allocator, value: Value) Allocator.Error![]const u8 {
+    switch (value) {
+        .int => |n| return std.fmt.allocPrint(gpa, "{d}", .{n}),
+        // slot: show.kinds
+    }
+}
+
+/// How an operator is written, for messages.
+fn spelling(op: Op) []const u8 {
+    return switch (op) {
+        .add => "+",
+        .subtract, .negate => "-",
+        .multiply => "*",
+        .divide => "/",
+        .remainder => "%",
+        // slot: op.spelling
+    };
+}
+```
+
+The evaluator walks the tree from the bottom up. Zig's overflow-checking builtins report whether a result fit, so an Int that would wrap becomes error R001 instead. Each kind of operator is one arm of a switch, and the slots after them are where division, and the operators of later chapters, go. The evaluator is given the session the line runs in, which later chapters use to look up names.
 
 ```zig file=src/lang.zig
 /// Computes an expression's value.
-pub fn evaluate(gpa: Allocator, out: *Failure, expr: *const Expr) Error!i64 {
+pub fn evaluate(s: *Session, out: *Failure, expr: *const Expr) Error!Value {
     switch (expr.*) {
-        .number => |n| return n,
-        .negate => |inner| {
-            const value = try evaluate(gpa, out, inner);
-            const result = @subWithOverflow(@as(i64, 0), value);
-            if (result[1] != 0) return fail(gpa, out, "R001", null, "-({d}) does not fit in an Int", .{value});
-            return result[0];
+        .number => |n| return .{ .int = n },
+        .unary => |u| {
+            const value = try evaluate(s, out, u.operand);
+            return applyUnary(s.gpa, out, u.op, value);
         },
         .binary => |b| {
-            const left = try evaluate(gpa, out, b.left);
-            const right = try evaluate(gpa, out, b.right);
-            return apply(gpa, out, b.op, left, right);
+            // slot: eval.binary
+            const left = try evaluate(s, out, b.left);
+            const right = try evaluate(s, out, b.right);
+            return applyBinary(s.gpa, out, b.op, left, right);
         },
+        // slot: eval.kinds
+    }
+}
+
+fn applyUnary(gpa: Allocator, out: *Failure, op: Op, value: Value) Error!Value {
+    switch (op) {
+        .negate => {
+            const n = value.int;
+            const result = @subWithOverflow(@as(i64, 0), n);
+            if (result[1] != 0) return fail(gpa, out, "R001", null, "-({d}) does not fit in an Int", .{n});
+            return .{ .int = result[0] };
+        },
+        // slot: eval.unary
+        else => unreachable,
     }
 }
 
 fn tooBig(gpa: Allocator, out: *Failure, op: Op, left: i64, right: i64) Error {
-    return fail(gpa, out, "R001", null, "{d} {s} {d} does not fit in an Int", .{ left, op.symbol(), right });
+    return fail(gpa, out, "R001", null, "{d} {s} {d} does not fit in an Int", .{ left, spelling(op), right });
 }
 
-fn apply(gpa: Allocator, out: *Failure, op: Op, left: i64, right: i64) Error!i64 {
-    const result = switch (op) {
-        .add => @addWithOverflow(left, right),
-        .subtract => @subWithOverflow(left, right),
-        .multiply => @mulWithOverflow(left, right),
-        // slot: eval.division
-    };
-    if (result[1] != 0) return tooBig(gpa, out, op, left, right);
-    return result[0];
+fn applyBinary(gpa: Allocator, out: *Failure, op: Op, left: Value, right: Value) Error!Value {
+    switch (op) {
+        .add, .subtract, .multiply => {
+            const a = left.int;
+            const b = right.int;
+            const result = switch (op) {
+                .add => @addWithOverflow(a, b),
+                .subtract => @subWithOverflow(a, b),
+                .multiply => @mulWithOverflow(a, b),
+                else => unreachable,
+            };
+            if (result[1] != 0) return tooBig(gpa, out, op, a, b);
+            return .{ .int = result[0] };
+        },
+        // slot: eval.binary-ops
+        else => unreachable,
+    }
 }
 ```
 
@@ -650,8 +773,8 @@ error R001: -9223372036854775808 / -1 does not fit in an Int
 
 Division fills the evaluator's slot. Zig's `@divFloor` rounds down, as Rubric does. Its `@rem` gives the remainder with the sign of the number being divided, so the code moves it to the divisor's side when the two differ. The smallest Int divided by `-1` is checked before either runs.
 
-```zig slot=eval.division
-.divide, .remainder => return divide(gpa, out, op, left, right),
+```zig slot=eval.binary-ops
+.divide, .remainder => return .{ .int = try divide(gpa, out, op, left.int, right.int) },
 ```
 
 ```zig file=src/lang.zig
@@ -671,24 +794,36 @@ fn divide(gpa: Allocator, out: *Failure, op: Op, left: i64, right: i64) Error!i6
 
 ## Running Rubric
 
-The three stages run one after another. If any of them finds a mistake, the answer is the error instead of a value:
+A session holds what Rubric remembers between typed lines; so far, nothing but where to allocate. Its stages run one after another: the lexer, the parser, and the evaluator. Slots between them let later chapters add a stage, or answer some lines another way. If any stage finds a mistake, the answer is the error instead of a value.
 
 ```zig file=src/lang.zig
-/// Rubric's answer to one typed line: its value, or the error it found.
-pub fn answer(gpa: Allocator, line: []const u8) Allocator.Error![]const u8 {
-    var failure: Failure = undefined;
-    const value = run(gpa, &failure, line) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Failed => return describe(gpa, failure),
-    };
-    return std.fmt.allocPrint(gpa, "{d}", .{value});
-}
+/// One run of Rubric: a transcript, or a single line from the command.
+pub const Session = struct {
+    gpa: Allocator,
+    // slot: session.fields
 
-fn run(gpa: Allocator, out: *Failure, line: []const u8) Error!i64 {
-    const tokens = try lex(gpa, out, line);
-    const expr = try parse(gpa, out, tokens);
-    return evaluate(gpa, out, expr);
-}
+    pub fn init(gpa: Allocator) Session {
+        return .{ .gpa = gpa };
+    }
+
+    /// Rubric's answer to typed input: its value, or the error it found.
+    pub fn answer(s: *Session, input: []const u8) Allocator.Error![]const u8 {
+        var failure: Failure = undefined;
+        return s.run(&failure, input) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Failed => return describe(s.gpa, failure),
+        };
+    }
+
+    fn run(s: *Session, out: *Failure, input: []const u8) Error![]const u8 {
+        const tokens = try lex(s.gpa, out, input);
+        // slot: run.tokens
+        const expr = try parse(s.gpa, out, tokens);
+        // slot: run.check
+        const value = try evaluate(s, out, expr);
+        return show(s.gpa, value);
+    }
+};
 ```
 
 The `rubric` command does two things. Given a line, it prints Rubric's answer:
@@ -712,7 +847,8 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(gpa);
     if (args.len == 2 and !std.mem.startsWith(u8, args[1], "--")) {
-        const reply = try lang.answer(gpa, args[1]);
+        var session = lang.Session.init(gpa);
+        const reply = try session.answer(args[1]);
         try std.Io.File.stdout().writeStreamingAll(io, reply);
         try std.Io.File.stdout().writeStreamingAll(io, "\n");
         if (std.mem.startsWith(u8, reply, "error ")) std.process.exit(1);
@@ -726,6 +862,7 @@ pub fn main(init: std.process.Init) !void {
         }
         return playBook(gpa, io, args[2], through);
     }
+    // slot: main.commands
     stop(usage);
 }
 
@@ -758,10 +895,12 @@ fn playBook(gpa: Allocator, io: std.Io, root: []const u8, through: ?[]const u8) 
                 std.debug.print("{s}:{d}: {s}\n", .{ path, mismatch.line, mismatch.message });
             }
         }
+        // slot: book.chapter
         if (through) |name| {
             if (std.mem.eql(u8, path, name) or std.mem.eql(u8, std.fs.path.basename(path), name)) break;
         }
     }
+    // slot: book.end
     if (wrong > 0) {
         std.debug.print("{d} of {d} examples disagree with Rubric\n", .{ wrong, played });
         std.process.exit(1);
