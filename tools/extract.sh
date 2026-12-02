@@ -3,6 +3,7 @@
 # It runs the extractor twice: once to write the new extractor, once more so
 # the new extractor writes gen itself. The gate checks that a third run
 # would change nothing.
+. "$(dirname "$0")/polite.sh"
 set -eu
 cd "$(dirname "$0")/.."
 for pass in 1 2; do

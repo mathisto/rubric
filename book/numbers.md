@@ -287,8 +287,8 @@ Arithmetic uses `+`, `-`, `*`, `/` and `%`, and parentheses to group. Spaces bet
 Any other character is an error, and the message names it:
 
 ```rubric error
-> 3 # 4
-error L001: unexpected character '#' (column 3)
+> 3 ; 4
+error L001: unexpected character ';' (column 3)
 ```
 
 The lexer turns a typed line into a list of tokens, the pieces the parser works with. Every token remembers its column, and the list always ends with an `end` token, so the parser never runs off the end.

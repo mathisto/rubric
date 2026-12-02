@@ -46,3 +46,6 @@ microcontrollers
 evaluator
 Bools?
 Ints?
+Koka
+Perceus
+noncopyable

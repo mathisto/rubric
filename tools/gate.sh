@@ -2,11 +2,12 @@
 # The checks every commit must pass. CI runs this file; so should you.
 # tests/prose holds deliberately bad prose, so it is left out of the prose
 # check and proved by prose-test.sh instead.
+. "$(dirname "$0")/polite.sh"
 set -eu
 cd "$(dirname "$0")/.."
 
 echo "== prose"
-vale README.md book research styles/README.md
+vale README.md book research docs styles/README.md
 sh tools/prose-test.sh
 
 echo "== code"

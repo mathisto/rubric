@@ -1,6 +1,7 @@
 #!/bin/sh
 # Publish the book: build its website into .build/site.
 # The Incipit is the repo's README.md; every other chapter lives in book/.
+. "$(dirname "$0")/polite.sh"
 set -eu
 cd "$(dirname "$0")/.."
 rm -rf .build
